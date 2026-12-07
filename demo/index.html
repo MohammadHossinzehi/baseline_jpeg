@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>baseline_jpeg playground</title>
+<style>
+  :root { --bg: #f6f7f9; --fg: #1d2330; --muted: #5d6677; --card: #fff; --line: #dde1e8; --accent: #2457d6; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #12151b; --fg: #e6e9ef; --muted: #98a2b3; --card: #1b2029; --line: #2c3340; --accent: #7aa2ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 16px 24px; align-items: center; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .controls label { display: flex; gap: 8px; align-items: center; }
+  input[type=range] { width: 180px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 16px 0; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 13px; }
+  .panes { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  figure { margin: 0; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+  canvas { width: 100%; height: auto; image-rendering: pixelated; display: block; border-radius: 4px; }
+  table.q { border-collapse: collapse; font: 12px ui-monospace, monospace; margin-top: 6px; }
+  table.q td { width: 30px; text-align: right; padding: 2px 4px; border: 1px solid var(--line); }
+  a { color: var(--accent); }
+  .err { color: #d33; }
+</style>
+</head>
+<body>
+<main>
+  <h1>baseline_jpeg playground</h1>
+  <p class="lead">Every byte below is produced by the encoder in <code>src/</code> and read back by the decoder in <code>src/</code>. Nothing here uses the browser's own JPEG codec.</p>
+
+  <div class="controls">
+    <label>Image <input type="file" id="file" accept="image/*"></label>
+    <label>Quality <input type="range" id="quality" min="1" max="100" value="60"> <output id="qv">60</output></label>
+    <label>Chroma
+      <select id="sub"><option>4:4:4</option><option>4:2:2</option><option selected>4:2:0</option><option>4:4:0</option></select>
+    </label>
+    <label><input type="checkbox" id="opt" checked> Optimised Huffman</label>
+    <label><input type="checkbox" id="gray"> Grayscale</label>
+    <a id="download" download="output.jpg" href="#">Download JPEG</a>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="panes">
+    <figure><figcaption>Original</figcaption><canvas id="orig"></canvas></figure>
+    <figure><figcaption>Decoded (our encoder, then our decoder)</figcaption><canvas id="dec"></canvas></figure>
+    <figure><figcaption>Absolute error x8 (brighter is worse)</figcaption><canvas id="err"></canvas></figure>
+    <figure><figcaption>Luma quantisation table at this quality (natural order)</figcaption><div id="qtable"></div></figure>
+  </div>
+</main>
+
+<script type="module">
+import { encode, decode, psnr, ssim } from '../src/index.js';
+
+const $ = (id) => document.getElementById(id);
+let source = null;
+
+function testCard(w = 384, h = 256) {
+  const c = new OffscreenCanvas(w, h);
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#0b3d91'); grad.addColorStop(0.5, '#f2a541'); grad.addColorStop(1, '#c0392b');
+  g.fillStyle = grad; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 9; i++) {
+    g.fillStyle = `hsl(${i * 40} 80% 55%)`;
+    g.beginPath(); g.arc(40 + i * 38, 80 + 30 * Math.sin(i), 22, 0, Math.PI * 2); g.fill();
+  }
+  g.fillStyle = '#fff'; g.font = 'bold 34px sans-serif'; g.fillText('8x8 DCT blocks', 24, 175);
+  g.fillStyle = '#000'; g.font = '13px monospace'; g.fillText('fine text shows ringing at low quality', 24, 205);
+  for (let x = 0; x < w; x += 2) { g.fillStyle = x % 4 ? '#222' : '#eee'; g.fillRect(x, 225, 2, 24); }
+  return g.getImageData(0, 0, w, h);
+}
+
+function draw(canvas, img) {
+  canvas.width = img.width; canvas.height = img.height;
+  const rgba = new ImageData(img.width, img.height);
+  for (let i = 0; i < img.width * img.height; i++) {
+    for (let c = 0; c < 3; c++) rgba.data[i * 4 + c] = img.data[i * img.channels + (img.channels === 1 ? 0 : c)];
+    rgba.data[i * 4 + 3] = 255;
+  }
+  canvas.getContext('2d').putImageData(rgba, 0, 0);
+}
+
+function stat(label, value) { return `<div class="stat"><b>${value}</b><span>${label}</span></div>`; }
+
+function run() {
+  if (!source) return;
+  $('qv').textContent = $('quality').value;
+  try {
+    const opts = { quality: +$('quality').value, subsampling: $('sub').value, optimizeHuffman: $('opt').checked, grayscale: $('gray').checked };
+    const t0 = performance.now();
+    const { bytes, stats } = encode(source, opts);
+    const t1 = performance.now();
+    const out = decode(bytes);
+    const t2 = performance.now();
+    const ref = out.channels === 1 ? toGray(source) : source;
+    draw($('orig'), ref);
+    draw($('dec'), out);
+    const err = { width: out.width, height: out.height, channels: out.channels, data: out.data.map((v, i) => Math.min(255, Math.abs(v - ref.data[i]) * 8)) };
+    draw($('err'), err);
+    const raw = source.width * source.height * 3;
+    $('stats').innerHTML = stat('bytes', bytes.length.toLocaleString())
+      + stat('bits per pixel', stats.bitsPerPixel.toFixed(3))
+      + stat('compression ratio', `${(raw / bytes.length).toFixed(1)} : 1`)
+      + stat('PSNR', `${psnr(ref, out).toFixed(2)} dB`)
+      + stat('SSIM', ssim(ref, out).toFixed(4))
+      + stat('encode / decode', `${(t1 - t0).toFixed(0)} / ${(t2 - t1).toFixed(0)} ms`);
+    const q = stats.quantTables[0];
+    $('qtable').innerHTML = `<table class="q">${[...Array(8)].map((_, y) => `<tr>${q.slice(y * 8, y * 8 + 8).map((v) => `<td>${v}</td>`).join('')}</tr>`).join('')}</table>`;
+    const link = $('download');
+    if (link.href.startsWith('blob:')) URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+  } catch (e) {
+    $('stats').innerHTML = `<p class="err">${e.message}</p>`;
+  }
+}
+
+function toGray(img) {
+  const n = img.width * img.height;
+  const data = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = i * img.channels;
+    data[i] = Math.max(0, Math.min(255, Math.round(0.299 * img.data[p] + 0.587 * img.data[p + 1] + 0.114 * img.data[p + 2])));
+  }
+  return { width: img.width, height: img.height, channels: 1, data };
+}
+
+function useImageData(id) {
+  const data = new Uint8Array(id.width * id.height * 3);
+  for (let i = 0; i < id.width * id.height; i++) data.set(id.data.subarray(i * 4, i * 4 + 3), i * 3);
+  source = { width: id.width, height: id.height, channels: 3, data };
+  run();
+}
+
+$('file').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const bmp = await createImageBitmap(f);
+  const scale = Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
+  const c = new OffscreenCanvas(Math.round(bmp.width * scale), Math.round(bmp.height * scale));
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  useImageData(c.getContext('2d').getImageData(0, 0, c.width, c.height));
+});
+for (const id of ['quality', 'sub', 'opt', 'gray']) $(id).addEventListener('input', run);
+useImageData(testCard());
+</script>
+</body>
+</html>
