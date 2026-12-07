@@ -1,0 +1,16 @@
+{
+  "name": "baseline-jpeg",
+  "version": "1.0.0",
+  "description": "A from scratch baseline JPEG encoder and decoder in zero dependency JavaScript, cross checked against libjpeg.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": "./src/index.js",
+  "bin": { "jpeg": "bin/jpeg.js" },
+  "scripts": {
+    "test": "node --test",
+    "demo": "python3 -m http.server 8080"
+  },
+  "engines": { "node": ">=18" },
+  "keywords": ["jpeg", "dct", "huffman", "codec", "image-compression"],
+  "license": "MIT"
+}
